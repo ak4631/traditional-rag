@@ -1,0 +1,296 @@
+Setting up a full-stack project with **Next.js** (App Router) and **PostgreSQL** is a fantastic choice. Next.js handles both your frontend and backend (API routes/Server Actions), while PostgreSQL gives you a robust, relational database. To bridge the two smoothly, we will use **Prisma**, a powerful ORM (Object-Relational Mapper).
+
+Here is a comprehensive, step-by-step guide to building a simple "Task Manager" application from scratch.
+
+---
+
+## Phase 1: Set Up the Next.js Project
+
+First, let's initialize a new Next.js application. Open your terminal and run:
+
+```bash
+npx create-next-app@latest nextjs-postgres-app
+
+```
+
+During the interactive prompt, select the following options:
+
+* **TypeScript?** Yes
+* **ESLint?** Yes
+* **Tailwind CSS?** Yes
+* **`src/` directory?** Yes (recommended for cleaner structure)
+* **App Router?** Yes (Required for this guide)
+* **Customize default import alias?** No
+
+Once created, navigate into your project folder:
+
+```bash
+cd nextjs-postgres-app
+
+```
+
+---
+
+## Phase 2: Set Up PostgreSQL
+
+You need a running PostgreSQL database. You can host one locally using Docker/PostgresApp, or use a cloud provider like **Neon.tech**, **Supabase**, or **Render**.
+
+Once you have your database, grab your **Database Connection String**. It will look something like this:
+
+```text
+postgresql://USER:PASSWORD@HOST:PORT/DATABASE?schema=public
+
+```
+
+### Configure Environment Variables
+
+Create a file named `.env` in the root of your project and add your connection string:
+
+```env
+DATABASE_URL="postgresql://johndoe:mypassword@localhost:5432/mydb?schema=public"
+
+```
+
+---
+
+## Phase 3: Integrate Prisma ORM
+
+Prisma will manage your database schema and provide a type-safe client to interact with PostgreSQL.
+
+### 1. Install Prisma Dependencies
+
+```bash
+npm install @prisma/client
+npm install prisma --save-dev
+
+```
+
+### 2. Initialize Prisma
+
+Run the initialization command to generate the Prisma folder:
+
+```bash
+npx prisma init
+
+```
+
+This creates a `prisma` folder with a `schema.prisma` file.
+
+### 3. Define Your Database Schema
+
+Open `prisma/schema.prisma` and define a simple `Todo` model:
+
+```prisma
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+generator client {
+  provider = "prisma-client-generated"
+}
+
+model Todo {
+  id        String   @id @default(uuid())
+  title     String
+  completed Boolean  @default(false)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+}
+
+```
+
+### 4. Run Database Migrations
+
+Map your Prisma schema to your actual PostgreSQL database:
+
+```bash
+npx prisma migrate dev --name init
+
+```
+
+This command creates the tables in PostgreSQL and generates the TypeScript client.
+
+### 5. Create a Singleton Prisma Client
+
+To avoid opening too many database connections during local development hot-reloads, create a file at `src/lib/db.ts`:
+
+```typescript
+import { PrismaClient } from '@prisma/client';
+
+const globalForPrisma = globalThis as unknown as { prisma: PrismaClient };
+
+export const db = globalForPrisma.prisma || new PrismaClient();
+
+if (process.env.NODE_ENV !== 'production') globalForPrisma.prisma = db;
+
+```
+
+---
+
+## Phase 4: Create Backend Logic (Server Actions)
+
+Next.js App Router allows us to use **Server Actions**, which are asynchronous functions that run directly on the server. This eliminates the need to write separate API routes.
+
+Create a file at `src/app/actions.ts` to handle fetching, creating, and deleting todos:
+
+```typescript
+'use server';
+
+import { db } from '@/lib/db';
+import { revalidatePath } from 'cache';
+
+// Fetch all todos
+export async function getTodos() {
+  return await db.todo.findMany({
+    orderBy: { createdAt: 'desc' },
+  });
+}
+
+// Create a new todo
+export async function addTodo(formData: FormData) {
+  const title = formData.get('title') as string;
+  
+  if (!title || title.trim() === '') return;
+
+  await db.todo.create({
+    data: { title },
+  });
+
+  // Refresh the page data without a full reload
+  revalidatePath('/');
+}
+
+// Toggle todo completion status
+export async function toggleTodo(id: string, completed: boolean) {
+  await db.todo.update({
+    where: { id },
+    data: { completed },
+  });
+  revalidatePath('/');
+}
+
+// Delete a todo
+export async function deleteTodo(id: string) {
+  await db.todo.delete({
+    where: { id },
+  });
+  revalidatePath('/');
+}
+
+```
+
+---
+
+## Phase 5: Build the Frontend UI
+
+Now, let's tie everything together in the main page view. We will combine a server-rendered list with client-side interactive elements (like checkboxes and delete buttons).
+
+### 1. Create a Interactive Client Component
+
+Because checkboxes require user interaction, let's create a small client component for the individual todo item.
+
+Create `src/components/TodoItem.tsx`:
+
+```typescript
+'use client';
+
+import { toggleTodo, deleteTodo } from '@/app/actions';
+
+interface TodoItemProps {
+  todo: {
+    id: string;
+    title: string;
+    completed: boolean;
+  };
+}
+
+export default function TodoItem({ todo }: TodoItemProps) {
+  return (
+    <li className="flex items-center justify-between p-3 bg-gray-50 rounded shadow-sm border border-gray-200">
+      <div className="flex items-center gap-3">
+        <input
+          type="checkbox"
+          checked={todo.completed}
+          onChange={(e) => toggleTodo(todo.id, e.target.checked)}
+          className="h-4 w-4 rounded cursor-pointer"
+        />
+        <span className={todo.completed ? 'line-through text-gray-400' : 'text-gray-800'}>
+          {todo.title}
+        </span>
+      </div>
+      <button
+        onClick={() => deleteTodo(todo.id)}
+        className="text-red-500 hover:text-red-700 text-sm font-medium"
+      >
+        Delete
+      </button>
+    </li>
+  );
+}
+
+```
+
+### 2. Update the Main Page
+
+Replace the contents of `src/app/page.tsx` to pull data from PostgreSQL and display the form and list:
+
+```typescript
+import { getTodos, addTodo } from './actions';
+import TodoItem from '@/components/TodoItem';
+
+export default async function Home() {
+  const todos = await getTodos();
+
+  return (
+    <main className="max-w-md mx-auto mt-10 p-6 bg-white rounded-lg shadow-md border border-gray-100">
+      <h1 className="text-2xl font-bold mb-6 text-gray-900 text-center">Fullstack Task Manager</h1>
+      
+      {/* Form to Add Todo */}
+      <form action={addTodo} className="flex gap-2 mb-6">
+        <input
+          type="text"
+          name="title"
+          placeholder="What needs to be done?"
+          required
+          className="flex-1 px-3 py-2 border border-gray-300 rounded focus:outline-none focus:ring-2 focus:ring-blue-500 text-black"
+        />
+        <button
+          type="submit"
+          className="px-4 py-2 bg-blue-600 text-white font-medium rounded hover:bg-blue-700 transition"
+        >
+          Add
+        </button>
+      </form>
+
+      {/* Todo List */}
+      {todos.length === 0 ? (
+        <p className="text-gray-500 text-center">No tasks yet. Add one above!</p>
+      ) : (
+        <ul className="space-y-3">
+          {todos.map((todo) => (
+            <TodoItem key={todo.id} todo={todo} />
+          ))}
+        </ul>
+      )}
+    </main>
+  );
+}
+
+```
+
+---
+
+## Phase 6: Run and Test
+
+Everything is configured! Start your local development server:
+
+```bash
+npm run dev
+
+```
+
+Open `http://localhost:3000` in your browser.
+
+1. Type a task into the input box and click **Add**. Next.js will securely write this straight to your PostgreSQL database using Server Actions and instantly refresh the UI.
+2. Check/uncheck a task or click **Delete** to see the data update dynamically in real time.
